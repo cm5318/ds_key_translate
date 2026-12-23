@@ -1,0 +1,13 @@
+{
+  "name": "quark-translate",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Chrome MV3 划词翻译扩展（DeepSeek），零第三方依赖。",
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
