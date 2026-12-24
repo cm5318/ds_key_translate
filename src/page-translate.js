@@ -31,9 +31,11 @@
   let runId = 0;
   let canceled = false;
 
-  let hoverMap = typeof WeakMap === 'function' ? new WeakMap() : null;
+  let hoverMap = typeof Map === 'function' ? new Map() : null;
   let hoverHideTimer = 0;
   let hoverNode = null;
+  let mouseMoveTimer = 0;
+  let lastPointer = null;
 
   // ---------- 基础工具 ----------
 
@@ -171,6 +173,11 @@
       clearTimeout(hoverHideTimer);
       hoverHideTimer = 0;
     }
+    if (mouseMoveTimer) {
+      clearTimeout(mouseMoveTimer);
+      mouseMoveTimer = 0;
+    }
+    lastPointer = null;
     if (host && host.parentNode) host.parentNode.removeChild(host);
     host = null;
     shadow = null;
@@ -259,25 +266,64 @@
     return { left: 8, top: 8, right: vp.width - 8, bottom: vp.height - 8, width: vp.width - 16, height: vp.height - 16 };
   }
 
-  function findHoverNode(target, event) {
+  function findHoverNodeByAncestor(target) {
     if (!hoverMap) return null;
     let node = target;
-    // 用光标位置精确取文本节点，区分同父多段文本
-    if (event && Number.isFinite(event.clientX) && Number.isFinite(event.clientY)) {
-      try {
-        if (typeof document.caretRangeFromPoint === 'function') {
-          const range = document.caretRangeFromPoint(event.clientX, event.clientY);
-          if (range && range.startContainer) node = range.startContainer;
-        }
-      } catch (err) {
-        // 拿不到精确文本节点时退回事件目标
-      }
-    }
     while (node && (node.nodeType === 1 || node.nodeType === 3)) {
       if (hoverMap.has(node)) return node;
       node = node.parentNode;
     }
     return null;
+  }
+
+  function hitTestNode(node, x, y) {
+    let rects = null;
+    try {
+      if (node.nodeType === 1) {
+        if (typeof node.getClientRects === 'function') rects = node.getClientRects();
+        else if (typeof node.getBoundingClientRect === 'function') rects = [node.getBoundingClientRect()];
+      } else if (node.nodeType === 3) {
+        if (typeof document.createRange === 'function') {
+          const range = document.createRange();
+          range.selectNodeContents(node);
+          rects = range.getClientRects();
+        }
+      }
+    } catch (err) {
+      rects = null;
+    }
+    if (!rects) return false;
+    for (let i = 0; i < rects.length; i += 1) {
+      const r = rects[i];
+      if (r && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) return true;
+    }
+    return false;
+  }
+
+  function resolveHoverNode(target, x, y) {
+    if (!hoverMap) return null;
+    // 1) caretRangeFromPoint 精确取光标下的文本节点
+    if (Number.isFinite(x) && Number.isFinite(y)) {
+      let textNode = null;
+      try {
+        if (typeof document.caretRangeFromPoint === 'function') {
+          const range = document.caretRangeFromPoint(x, y);
+          if (range && range.startContainer) textNode = range.startContainer;
+        }
+      } catch (err) {
+        textNode = null;
+      }
+      if (textNode) {
+        const hit = findHoverNodeByAncestor(textNode);
+        if (hit) return hit;
+      }
+      // 2) 回退：对已记录段做 Range getClientRects 命中测试
+      for (const node of hoverMap.keys()) {
+        if (hitTestNode(node, x, y)) return node;
+      }
+    }
+    // 3) 回退：从事件目标向上查祖先
+    return findHoverNodeByAncestor(target);
   }
 
   // ---------- 渲染 ----------
@@ -363,7 +409,7 @@
         seg.translationEl = null;
       }
     }
-    hoverMap = typeof WeakMap === 'function' ? new WeakMap() : null;
+    hoverMap = typeof Map === 'function' ? new Map() : null;
     hoverNode = null;
     hideTooltip(true);
   }
@@ -386,7 +432,10 @@
       records.splice(oldIdx, 1);
     }
     records.push(seg);
-    if (doneNodes) doneNodes.set(seg.node, { original: seg.text, translation: translation });
+    if (doneNodes) {
+      const normTranslation = typeof API.normalizeText === 'function' ? API.normalizeText(translation) : translation;
+      doneNodes.set(seg.node, { original: seg.text, translation: normTranslation });
+    }
     renderSegment(seg, currentMode);
     doneSegments += 1;
     broadcast();
@@ -605,15 +654,32 @@
       }
       return;
     }
-    const node = findHoverNode(target, event);
+    const node = resolveHoverNode(target, event.clientX, event.clientY);
     if (node) showTooltip(hoverMap.get(node), rectOf(node), node);
+  }
+
+  function onMouseMove(event) {
+    if (!event || !Number.isFinite(event.clientX) || !Number.isFinite(event.clientY)) return;
+    if (!tooltip || tooltip.hidden) return;
+    lastPointer = { x: event.clientX, y: event.clientY, target: event.target };
+    if (mouseMoveTimer) return;
+    mouseMoveTimer = setTimeout(() => {
+      mouseMoveTimer = 0;
+      if (!tooltip || tooltip.hidden) return;
+      const p = lastPointer;
+      if (!p) return;
+      const node = resolveHoverNode(p.target, p.x, p.y);
+      if (node && node !== hoverNode) {
+        showTooltip(hoverMap.get(node), rectOf(node), node);
+      }
+    }, 50);
   }
 
   function onMouseOut(event) {
     const to = event.relatedTarget;
     if (to && to.nodeType === 1) {
       if (isInsideTooltip(to)) return; // 移入气泡：保持
-      if (findHoverNode(to)) return;   // 移到另一个已译节点
+      if (findHoverNodeByAncestor(to)) return;   // 移到另一个已译节点
     }
     hideTooltip(false);
   }
@@ -667,6 +733,7 @@
     buildHost();
     document.addEventListener('mouseover', onMouseOver, true);
     document.addEventListener('mouseout', onMouseOut, true);
+    document.addEventListener('mousemove', onMouseMove, true);
     window.addEventListener('scroll', onScrollCapture, true);
     window.addEventListener('resize', onResize);
   }

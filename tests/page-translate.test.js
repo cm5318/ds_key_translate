@@ -10,7 +10,10 @@ class FakeText {
     this.nodeType = 3;
     this.nodeValue = value;
     this.parentNode = null;
+    this.rect = null;
   }
+  getClientRects() { return this.rect ? [this.rect] : []; }
+  getBoundingClientRect() { return this.rect; }
 }
 
 class FakeShadowRoot {
@@ -154,6 +157,14 @@ class FakeElement {
   }
 }
 
+class FakeRange {
+  selectNodeContents(node) { this._node = node; }
+  getClientRects() {
+    if (this._node && typeof this._node.getClientRects === 'function') return this._node.getClientRects();
+    return [];
+  }
+}
+
 class FakeDocumentFragment {
   constructor() {
     this.nodeType = 11;
@@ -198,6 +209,7 @@ const documentMock = {
   body: bodyEl,
   createElement: (tag) => new FakeElement(tag),
   createDocumentFragment: () => new FakeDocumentFragment(),
+  createRange: () => new FakeRange(),
   caretRangeFromPoint: () => null,
   getElementById(id) {
     const walk = (node) => {
@@ -675,9 +687,11 @@ test('悬停模式：同父多段文本按文本节点为键，各自显示各�
   fireDocument('mouseover', { target: div, clientX: 1, clientY: 1 });
   assert.equal(getTooltip().textContent, '译(First)', '悬停 First 显示 First 译文');
 
+  // 同父文本间移动：目标仍是 div，不会再触发 mouseover，靠 mousemove 重命中刷新
   caretTextNode = secondText;
-  fireDocument('mouseover', { target: div, clientX: 2, clientY: 2 });
-  assert.equal(getTooltip().textContent, '译(Second)', '悬停 Second 显示 Second 译文');
+  fireDocument('mousemove', { target: div, clientX: 2, clientY: 2 });
+  await sleep(60);
+  assert.equal(getTooltip().textContent, '译(Second)', 'mousemove 后应刷新为 Second 译文');
 });
 
 test('SPA 原位更新正文后可再次翻译并显示新译文', async () => {
@@ -726,4 +740,48 @@ test('编号异常：整批重试一次后拆单段重发', async () => {
   assert.equal(state.doneSegments, 2);
   assert.equal(p1.nextSibling.textContent, '译(Alpha)');
   assert.equal(p2.nextSibling.textContent, '译(Beta)');
+});
+
+test('悬停模式：caretRangeFromPoint 不可用时按 Range 命中回退', async () => {
+  const div = new FakeElement('DIV');
+  const firstText = new FakeText('First');
+  firstText.rect = { left: 0, top: 0, right: 50, bottom: 20 };
+  div.appendChild(firstText);
+  div.appendChild(new FakeElement('INPUT'));
+  const secondText = new FakeText('Second');
+  secondText.rect = { left: 60, top: 0, right: 120, bottom: 20 };
+  div.appendChild(secondText);
+  setBody(div);
+  sendContent({ type: 'QT_PAGE_SET_MODE', mode: 'hover' });
+  responder = okResponder;
+  sendContent({ type: 'QT_PAGE_START' });
+  await sleep(5);
+
+  documentMock.caretRangeFromPoint = () => null; // caret 不可用
+
+  fireDocument('mouseover', { target: div, clientX: 10, clientY: 10 });
+  assert.equal(getTooltip().textContent, '译(First)', '命中 First');
+
+  fireDocument('mouseover', { target: div, clientX: 80, clientY: 10 });
+  assert.equal(getTooltip().textContent, '译(Second)', '命中 Second');
+});
+
+test('译文含连续空格：再点翻译不重发请求，还原回到最初原文', async () => {
+  const p1 = pEl('Original');
+  setBody(p1);
+  sendContent({ type: 'QT_PAGE_SET_MODE', mode: 'full' });
+  responder = () => ({ ok: true, translation: '[1]\n译文  空格' });
+  sendContent({ type: 'QT_PAGE_START' });
+  await sleep(5);
+  assert.equal(batchRequests().length, 1);
+  assert.equal(p1.textContent, '译文  空格');
+
+  // 再点翻译：当前文本归一化后等于已记录译文，不应重发请求
+  sendContent({ type: 'QT_PAGE_START' });
+  await sleep(5);
+  assert.equal(batchRequests().length, 1, '不应重发请求');
+
+  // 还原应回到最初原文
+  sendContent({ type: 'QT_PAGE_RESTORE' });
+  assert.equal(bodyEl.childNodes[0].textContent, 'Original');
 });
