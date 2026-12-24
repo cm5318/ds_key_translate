@@ -718,6 +718,14 @@
 
   function onMouseMove(event) {
     if (!event || !Number.isFinite(event.clientX) || !Number.isFinite(event.clientY)) return;
+    if (isInsideTooltip(event.target)) {
+      // 气泡内移动（shadow DOM 会把事件重定向到 host）：取消待收起并停在气泡，不做命中解析、不动 lastPointer
+      if (hoverHideTimer) {
+        clearTimeout(hoverHideTimer);
+        hoverHideTimer = 0;
+      }
+      return;
+    }
     lastPointer = { x: event.clientX, y: event.clientY, target: event.target };
     if (mouseMoveTimer) return;
     mouseMoveTimer = setTimeout(() => {

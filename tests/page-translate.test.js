@@ -640,6 +640,55 @@ await sleep(200);
 assert.equal(getTooltip().hidden, true, '移开气泡后延迟收起');
 });
 
+test('悬停气泡：进入 host 后连续 mousemove（target 重定向到 host）气泡保持显示', async () => {
+const p1 = pEl('Hello world');
+setBody(p1, pEl('Second paragraph'));
+sendContent({ type: 'QT_PAGE_SET_MODE', mode: 'hover' });
+responder = okResponder;
+sendContent({ type: 'QT_PAGE_START' });
+await sleep(5);
+
+fireDocument('mouseover', { target: p1 });
+assert.equal(getTooltip().hidden, false, '先在原文上显示气泡');
+
+// 离开原文进入气泡：mouseout 先布防 150ms 延迟收起，mouseover(host) 再取消
+fireDocument('mouseout', { relatedTarget: null });
+const host = documentMock.getElementById('quark-translate-page-root');
+fireDocument('mouseover', { target: host });
+
+// 真实 shadow DOM 下气泡内 mousemove 被重定向为 host target；连续多次越过 150ms 窗口
+for (let i = 0; i < 4; i += 1) {
+  fireDocument('mousemove', { target: host, clientX: 10 + i, clientY: 10 });
+  await sleep(60);
+}
+await sleep(200);
+assert.equal(getTooltip().hidden, false, '光标一直在气泡内，连续 mousemove 不应收起气泡');
+});
+
+test('悬停气泡对照：进入 host 后移到空白，mousemove 仍会延迟收起', async () => {
+const p1 = pEl('Hello world');
+setBody(p1);
+sendContent({ type: 'QT_PAGE_SET_MODE', mode: 'hover' });
+responder = okResponder;
+sendContent({ type: 'QT_PAGE_START' });
+await sleep(5);
+
+fireDocument('mouseover', { target: p1 });
+assert.equal(getTooltip().hidden, false);
+
+// 先移出原文（布防 150ms 收起），再进入气泡取消，模拟真实进入路径
+fireDocument('mouseout', { relatedTarget: null });
+const host = documentMock.getElementById('quark-translate-page-root');
+fireDocument('mouseover', { target: host });
+
+// 真正移到无命中的空白区域：坐标落在 p1 默认矩形(0,0,200,24) 之外，caret 不可用、几何也不命中
+fireDocument('mousemove', { target: bodyEl, clientX: 300, clientY: 400 });
+await sleep(60); // 越过 50ms 节流，执行命中解析
+assert.equal(getTooltip().hidden, false, '延迟收起窗口内仍显示');
+await sleep(200); // 越过 150ms 收起延时
+assert.equal(getTooltip().hidden, true, '移到空白后应延迟收起');
+});
+
 test('游离文本成功后不标记父容器：未完成子段可被再次翻译', async () => {
 const div = new FakeElement('DIV');
 const leadText = new FakeText('Lead');
