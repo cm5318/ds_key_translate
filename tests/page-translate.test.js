@@ -64,6 +64,7 @@ class FakeElement {
       this.listeners = new Map();
   }
   get children() { return this.childNodes.filter((c) => c.nodeType === 1); }
+  get firstChild() { return this.childNodes[0] || null; }
   get nextSibling() {
     const parent = this.parentNode;
     if (!parent) return null;
@@ -153,6 +154,27 @@ class FakeElement {
   }
 }
 
+class FakeDocumentFragment {
+  constructor() {
+    this.nodeType = 11;
+    this.childNodes = [];
+    this.parentNode = null;
+  }
+  get firstChild() { return this.childNodes[0] || null; }
+  appendChild(child) {
+    if (child.parentNode) child.parentNode.removeChild(child);
+    child.parentNode = this;
+    this.childNodes.push(child);
+    return child;
+  }
+  removeChild(child) {
+    const i = this.childNodes.indexOf(child);
+    if (i !== -1) this.childNodes.splice(i, 1);
+    child.parentNode = null;
+    return child;
+  }
+}
+
 class FakeCSSStyleSheet {
   replaceSync(text) { this.cssText = text; }
 }
@@ -175,6 +197,8 @@ const documentMock = {
   documentElement: htmlEl,
   body: bodyEl,
   createElement: (tag) => new FakeElement(tag),
+  createDocumentFragment: () => new FakeDocumentFragment(),
+  caretRangeFromPoint: () => null,
   getElementById(id) {
     const walk = (node) => {
       if (node.id === id) return node;
@@ -541,21 +565,28 @@ const span = div.childNodes.find((c) => c.nodeType === 1 && c.tagName === 'SPAN'
 assert.equal(span.textContent, 'Keep', 'translate=no 不应被删');
 });
 
-test('full 模式对含行内元素的块退回插入译文块，不破坏行内结构', async () => {
+test('full 模式：含行内元素的段落也整段替换，还原后复用原节点且监听保留', async () => {
 const p1 = new FakeElement('P');
 p1.appendChild(new FakeText('Run '));
 const code = new FakeElement('CODE');
 code.appendChild(new FakeText('npm i'));
 p1.appendChild(code);
+let clicks = 0;
+code.addEventListener('click', () => { clicks += 1; });
 setBody(p1);
 sendContent({ type: 'QT_PAGE_SET_MODE', mode: 'full' });
 responder = okResponder;
 sendContent({ type: 'QT_PAGE_START' });
 await sleep(5);
 
-assert.equal(p1.textContent, 'Run npm i', '原文与行内 code 保留');
-assert.ok(p1.nextSibling && p1.nextSibling.tagName === 'DIV', '应插入译文块');
-assert.equal(p1.nextSibling.textContent, '译(Run npm i)');
+assert.equal(p1.textContent, '译(Run npm i)', '原文应被译文替换');
+  assert.equal(p1.childNodes.length, 1, '只剩译文文本节点');
+
+  sendContent({ type: 'QT_PAGE_RESTORE' });
+  assert.equal(p1.textContent, 'Run npm i');
+  const codeNode = p1.childNodes.find((c) => c.nodeType === 1 && c.tagName === 'CODE');
+  assert.equal(codeNode, code, '还原应复用原 code 节点');
+  assert.equal(codeNode.listeners.get('click').length, 1, '监听仍在');
 });
 
 test('还原不复用 cloneNode：节点身份与事件监听保留', async () => {
@@ -622,4 +653,77 @@ const state2 = sendContent({ type: 'QT_PAGE_GET_STATE' }).res.state;
 assert.equal(state2.status, 'done');
 assert.equal(state2.doneSegments, 1, '补齐未完成的子段');
 assert.equal(state2.errorSegments, 0);
+});
+
+test('悬停模式：同父多段文本按文本节点为键，各自显示各自译文', async () => {
+  const div = new FakeElement('DIV');
+  const firstText = new FakeText('First');
+  div.appendChild(firstText);
+  div.appendChild(new FakeElement('INPUT'));
+  const secondText = new FakeText('Second');
+  div.appendChild(secondText);
+  setBody(div);
+  sendContent({ type: 'QT_PAGE_SET_MODE', mode: 'hover' });
+  responder = okResponder;
+  sendContent({ type: 'QT_PAGE_START' });
+  await sleep(5);
+
+  let caretTextNode = null;
+  documentMock.caretRangeFromPoint = () => ({ startContainer: caretTextNode });
+
+  caretTextNode = firstText;
+  fireDocument('mouseover', { target: div, clientX: 1, clientY: 1 });
+  assert.equal(getTooltip().textContent, '译(First)', '悬停 First 显示 First 译文');
+
+  caretTextNode = secondText;
+  fireDocument('mouseover', { target: div, clientX: 2, clientY: 2 });
+  assert.equal(getTooltip().textContent, '译(Second)', '悬停 Second 显示 Second 译文');
+});
+
+test('SPA 原位更新正文后可再次翻译并显示新译文', async () => {
+  const p1 = pEl('Old');
+  setBody(p1);
+  sendContent({ type: 'QT_PAGE_SET_MODE', mode: 'hover' });
+  responder = okResponder;
+  sendContent({ type: 'QT_PAGE_START' });
+  await sleep(5);
+  assert.equal(batchRequests().length, 1);
+
+  // SPA 在同一节点上原位更新正文
+  p1.textContent = 'New';
+  responder = okResponder;
+  sendContent({ type: 'QT_PAGE_START' });
+  await sleep(5);
+  assert.equal(batchRequests().length, 2, '应有新请求');
+
+  fireDocument('mouseover', { target: p1 });
+  assert.equal(getTooltip().textContent, '译(New)', '悬停显示新译文');
+});
+
+test('编号异常：整批重试一次后拆单段重发', async () => {
+  const p1 = pEl('Alpha');
+  const p2 = pEl('Beta');
+  setBody(p1, p2);
+  sendContent({ type: 'QT_PAGE_SET_MODE', mode: 'bilingual' });
+  let batchCount = 0;
+  let singleCount = 0;
+  responder = (message) => {
+    const markers = (message.text.match(/^\[\d+\]/gm) || []).length;
+    if (markers > 1) {
+      batchCount += 1;
+      return { ok: true, translation: '[1]\n错误\n[1]\n重复' };
+    }
+    singleCount += 1;
+    return { ok: true, translation: okBatch(message) };
+  };
+  sendContent({ type: 'QT_PAGE_START' });
+  await sleep(20);
+
+  assert.equal(batchCount, 2, '整批应请求两次（重试一次）');
+  assert.equal(singleCount, 2, '应拆成 2 个单段请求');
+  const state = sendContent({ type: 'QT_PAGE_GET_STATE' }).res.state;
+  assert.equal(state.status, 'done');
+  assert.equal(state.doneSegments, 2);
+  assert.equal(p1.nextSibling.textContent, '译(Alpha)');
+  assert.equal(p2.nextSibling.textContent, '译(Beta)');
 });

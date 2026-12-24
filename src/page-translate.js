@@ -22,7 +22,7 @@
   let currentMode = 'bilingual'; // full | bilingual | hover
   let records = [];     // 已翻译片段（含 translation）
   let segments = [];    // 本次运行的收集结果
-  let doneNodes = typeof Set === 'function' ? new Set() : null; // 已完成的节点（去重/识别未完成）
+  let doneNodes = typeof Map === 'function' ? new Map() : null; // 节点 → { original, translation }（去重并支持 SPA 原位更新重翻）
   let totalSegments = 0;
   let doneSegments = 0;
   let errorSegments = 0;
@@ -244,7 +244,7 @@
 
   function rectOf(target) {
     try {
-      let node = target;
+      let node = target && target.nodeType === 1 ? target : target && target.parentNode;
       while (node && node.nodeType === 1) {
         if (typeof node.getBoundingClientRect === 'function') {
           const r = node.getBoundingClientRect();
@@ -259,10 +259,21 @@
     return { left: 8, top: 8, right: vp.width - 8, bottom: vp.height - 8, width: vp.width - 16, height: vp.height - 16 };
   }
 
-  function findHoverNode(target) {
+  function findHoverNode(target, event) {
     if (!hoverMap) return null;
-    let node = target && target.nodeType === 1 ? target : target && target.parentElement;
-    while (node && node.nodeType === 1) {
+    let node = target;
+    // 用光标位置精确取文本节点，区分同父多段文本
+    if (event && Number.isFinite(event.clientX) && Number.isFinite(event.clientY)) {
+      try {
+        if (typeof document.caretRangeFromPoint === 'function') {
+          const range = document.caretRangeFromPoint(event.clientX, event.clientY);
+          if (range && range.startContainer) node = range.startContainer;
+        }
+      } catch (err) {
+        // 拿不到精确文本节点时退回事件目标
+      }
+    }
+    while (node && (node.nodeType === 1 || node.nodeType === 3)) {
       if (hoverMap.has(node)) return node;
       node = node.parentNode;
     }
@@ -293,18 +304,18 @@
   }
 
   function renderFull(seg) {
-    if (seg.kind === 'element') {
-      if (seg.fullSafe) {
-        seg.node.textContent = seg.translation;
-        seg.renderedFull = true;
-        return;
-      }
-      // 含行内元素（b/a/code 等）或非纯文本：不能 textContent 替换，退回插入译文块
-      renderBilingual(seg);
+    if (seg.kind === 'text') {
+      seg.node.nodeValue = seg.translation;
+      seg.renderedFull = true;
       return;
     }
-    // 文本节点：nodeValue 替换，还原时写回 rawText
-    seg.node.nodeValue = seg.translation;
+    // element：把原孩子节点（原节点本身）移入 fragment 保存，再整段替换为译文纯文本
+    const frag = document.createDocumentFragment();
+    while (seg.node.firstChild) {
+      frag.appendChild(seg.node.firstChild);
+    }
+    seg.savedFragment = frag;
+    seg.node.textContent = seg.translation;
     seg.renderedFull = true;
   }
 
@@ -321,8 +332,8 @@
 
   function renderHover(seg) {
     if (!hoverMap) return;
-    const target = seg.kind === 'element' ? seg.node : seg.node.parentNode;
-    if (target && target.nodeType === 1) hoverMap.set(target, seg.translation);
+    // 以片段节点本身为键（文本段用文本节点、元素段用元素），同父多段互不覆盖
+    hoverMap.set(seg.node, seg.translation);
     seg.renderedFull = false;
   }
 
@@ -336,8 +347,15 @@
   function undoRender() {
     for (const seg of records) {
       if (seg.renderedFull) {
-        if (seg.kind === 'element') seg.node.textContent = seg.rawText;
-        else seg.node.nodeValue = seg.rawText;
+        if (seg.kind === 'text') {
+          seg.node.nodeValue = seg.rawText;
+        } else if (seg.savedFragment) {
+          while (seg.node.firstChild) seg.node.removeChild(seg.node.firstChild);
+          while (seg.savedFragment.firstChild) {
+            seg.node.appendChild(seg.savedFragment.firstChild);
+          }
+          seg.savedFragment = null;
+        }
         seg.renderedFull = false;
       }
       if (seg.translationEl && seg.translationEl.parentNode) {
@@ -358,8 +376,17 @@
 
   function applySegment(seg, translation) {
     seg.translation = translation;
+    // 同一节点被重新翻译（SPA 原位更新）：移除旧记录与其注入的译文/旧 fragment
+    const oldIdx = records.findIndex((r) => r.node === seg.node);
+    if (oldIdx !== -1) {
+      const old = records[oldIdx];
+      if (old.translationEl && old.translationEl.parentNode) {
+        old.translationEl.parentNode.removeChild(old.translationEl);
+      }
+      records.splice(oldIdx, 1);
+    }
     records.push(seg);
-    if (doneNodes) doneNodes.add(seg.node);
+    if (doneNodes) doneNodes.set(seg.node, { original: seg.text, translation: translation });
     renderSegment(seg, currentMode);
     doneSegments += 1;
     broadcast();
@@ -491,7 +518,14 @@
     const collected = typeof API.collectSegments === 'function'
       ? API.collectSegments(document.body)
       : [];
-    segments = doneNodes ? collected.filter((s) => !doneNodes.has(s.node)) : collected;
+    segments = doneNodes
+      ? collected.filter((s) => {
+        const entry = doneNodes.get(s.node);
+        if (!entry) return true;
+        // 当前文本既不是记录的原文、也不是记录译文 → 视为页面更新，重新翻译
+        return s.text !== entry.original && s.text !== entry.translation;
+      })
+      : collected;
 
     if (segments.length === 0) {
       if (doneNodes && doneNodes.size > 0) {
@@ -571,7 +605,7 @@
       }
       return;
     }
-    const node = findHoverNode(target);
+    const node = findHoverNode(target, event);
     if (node) showTooltip(hoverMap.get(node), rectOf(node), node);
   }
 

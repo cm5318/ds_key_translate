@@ -170,7 +170,7 @@ test('collectSegments：含受保护子树的叶子块拆成文本段，跳过�
   assert.equal(segs[0].text, 'Hello');
 });
 
-test('collectSegments：纯文本叶子块 fullSafe=true，含行内元素的块 fullSafe=false', () => {
+test('collectSegments：纯文本与含行内元素的叶子块都作为 element 段收集', () => {
   const plain = p('plain text');
   const mixed = el('P');
   mixed.appendChild(txt('Run '));
@@ -179,9 +179,10 @@ test('collectSegments：纯文本叶子块 fullSafe=true，含行内元素的块
   mixed.appendChild(code);
   const segs = P.collectSegments(bodyWith(plain, mixed));
   assert.equal(segs.length, 2);
-  assert.equal(segs[0].fullSafe, true);
-  assert.equal(segs[0].rawText, 'plain text');
-  assert.equal(segs[1].fullSafe, false);
+  assert.equal(segs[0].kind, 'element');
+  assert.equal(segs[0].text, 'plain text');
+  assert.equal(segs[1].kind, 'element');
+  assert.equal(segs[1].text, 'Run npm i');
 });
 
 test('collectSegments：跳过纯空白与纯符号（无字母）片段', () => {

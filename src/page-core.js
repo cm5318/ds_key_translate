@@ -134,19 +134,10 @@
     return true;
   }
 
-  /** 纯文本元素：没有任何元素子节点 → 全文模式可安全 textContent 替换并无损还原。 */
-  function isPureTextElement(el) {
-    for (const child of el.childNodes || []) {
-      if (child.nodeType === 1) return false;
-    }
-    return true;
-  }
-
   /**
    * 从 root 起收集可翻译的片段。
-   * 返回 [{ kind:'element', node, text, rawText, fullSafe } | { kind:'text', node, text, rawText }]。
-   * - element：叶子块元素（段落/标题/列表项/表格单元格/引用等），text 是展平后的文本，
-   *   rawText 是原文（全文模式还原用），fullSafe 表示全文模式可安全替换。
+   * 返回 [{ kind:'element', node, text } | { kind:'text', node, text, rawText }]。
+   * - element：叶子块元素（段落/标题/列表项/表格单元格/引用等），text 是展平后的文本。
    * - text：非叶子块容器里的“游离/引导”文本节点，rawText 保留原文用于还原。
    * 跳过：受保护标签、contenteditable、translate=no、注入译文块、不可见节点、纯空白/纯符号文本；
    * 含受保护子树的叶子块不整块展平（避免全文模式删掉表单/代码），改为向下遍历、文本节点单独成段。
@@ -170,13 +161,7 @@
         if (!hasProtectedDescendant(node)) {
           const text = normalizeText(collectDirectText(node));
           if (hasMeaningfulText(text)) {
-            segments.push({
-              kind: 'element',
-              node: node,
-              text: text,
-              rawText: node.textContent || '',
-              fullSafe: isPureTextElement(node),
-            });
+            segments.push({ kind: 'element', node: node, text: text });
           }
           return;
         }
@@ -295,7 +280,6 @@
     isVisible: isVisible,
     normalizeText: normalizeText,
     hasProtectedDescendant: hasProtectedDescendant,
-    isPureTextElement: isPureTextElement,
     collectSegments: collectSegments,
     packBatches: packBatches,
     buildBatchText: buildBatchText,
