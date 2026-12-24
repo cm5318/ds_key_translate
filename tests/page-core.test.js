@@ -38,6 +38,14 @@ class FakeNode {
     child.parentNode = null;
     return child;
   }
+  get textContent() {
+    let out = '';
+    for (const c of this.childNodes) {
+      if (c.nodeType === 3) out += c.nodeValue;
+      else if (c.nodeType === 1) out += c.textContent;
+    }
+    return out;
+  }
   getAttribute(name) {
     return this.attrs.has(name) ? this.attrs.get(name) : null;
   }
@@ -111,19 +119,69 @@ test('collectSegments：跳过 script/style/noscript/pre/textarea/input/select/c
   assert.equal(segs[0].text, 'visible paragraph');
 });
 
-test('collectSegments：跳过 translate=no、已翻译节点与不可见节点', () => {
-  const marked = p('already done');
-  marked.setAttribute('data-qt-translated', '1');
+test('collectSegments：跳过 translate=no 与不可见节点', () => {
   const noTranslate = p('do not translate');
   noTranslate.setAttribute('translate', 'no');
   const hiddenP = p('hidden text');
   hiddenP.hidden = true;
   const displayNone = p('display none');
   displayNone.style.display = 'none';
-  const body = bodyWith(marked, noTranslate, hiddenP, displayNone, p('keep me'));
+  const body = bodyWith(noTranslate, hiddenP, displayNone, p('keep me'));
   const segs = P.collectSegments(body);
   assert.equal(segs.length, 1);
   assert.equal(segs[0].text, 'keep me');
+});
+
+test('collectSegments：展平时跳过隐藏后代（hidden / display:none / aria-hidden）', () => {
+  const para = el('P');
+  para.appendChild(txt('Visible '));
+  const hiddenSpan = el('SPAN');
+  hiddenSpan.hidden = true;
+  hiddenSpan.appendChild(txt('SECRET1'));
+  para.appendChild(hiddenSpan);
+  const displayNoneSpan = el('SPAN');
+  displayNoneSpan.style.display = 'none';
+  displayNoneSpan.appendChild(txt('SECRET2'));
+  para.appendChild(displayNoneSpan);
+  const ariaHidden = el('SPAN');
+  ariaHidden.setAttribute('aria-hidden', 'true');
+  ariaHidden.appendChild(txt('SECRET3'));
+  para.appendChild(ariaHidden);
+  const segs = P.collectSegments(bodyWith(para));
+  assert.equal(segs.length, 1);
+  assert.equal(segs[0].text, 'Visible');
+  assert.ok(!segs[0].text.includes('SECRET'));
+});
+
+test('collectSegments：含受保护子树的叶子块拆成文本段，跳过表单/代码/禁止翻译区', () => {
+  const div = el('DIV');
+  div.appendChild(txt('Hello'));
+  div.appendChild(el('INPUT'));
+  const pre = el('PRE');
+  pre.appendChild(txt('code block'));
+  div.appendChild(pre);
+  const noTrans = el('SPAN');
+  noTrans.setAttribute('translate', 'no');
+  noTrans.appendChild(txt('Keep'));
+  div.appendChild(noTrans);
+  const segs = P.collectSegments(bodyWith(div));
+  assert.equal(segs.length, 1);
+  assert.equal(segs[0].kind, 'text');
+  assert.equal(segs[0].text, 'Hello');
+});
+
+test('collectSegments：纯文本叶子块 fullSafe=true，含行内元素的块 fullSafe=false', () => {
+  const plain = p('plain text');
+  const mixed = el('P');
+  mixed.appendChild(txt('Run '));
+  const code = el('CODE');
+  code.appendChild(txt('npm i'));
+  mixed.appendChild(code);
+  const segs = P.collectSegments(bodyWith(plain, mixed));
+  assert.equal(segs.length, 2);
+  assert.equal(segs[0].fullSafe, true);
+  assert.equal(segs[0].rawText, 'plain text');
+  assert.equal(segs[1].fullSafe, false);
 });
 
 test('collectSegments：跳过纯空白与纯符号（无字母）片段', () => {
@@ -214,11 +272,32 @@ test('parseBatchResponse：段数缺失（少了某段）返回 ok=false', () =>
   assert.equal(res.translations[1], null);
 });
 
-test('parseBatchResponse：译文内部的行首方括号不当作编号标记', () => {
+test('parseBatchResponse：译文行中的方括号不当作编号标记', () => {
   const raw = '[1]\n译文 [2] 保留\n[2]\n世界';
   const res = P.parseBatchResponse(raw, 2);
   assert.equal(res.ok, true);
   assert.deepEqual(res.translations, ['译文 [2] 保留', '世界']);
+});
+
+test('parseBatchResponse：重复编号判失败', () => {
+  assert.equal(P.parseBatchResponse('[1]\nA\n[2]\nB\n[1]\nC', 2).ok, false);
+});
+
+test('parseBatchResponse：缺号判失败', () => {
+  assert.equal(P.parseBatchResponse('[1]\nA\n[3]\nC', 3).ok, false);
+});
+
+test('parseBatchResponse：越界编号判失败', () => {
+  assert.equal(P.parseBatchResponse('[1]\nA\n[4]\nD', 2).ok, false);
+});
+
+test('parseBatchResponse：空段判失败', () => {
+  assert.equal(P.parseBatchResponse('[1]\nA\n[2]\n   ', 2).ok, false);
+});
+
+test('parseBatchResponse：译文内容里行首出现 [N] 造成重复/越界也判失败', () => {
+  assert.equal(P.parseBatchResponse('[1]\nfoo\n[2]\nbar\n[2]\nbaz', 2).ok, false);
+  assert.equal(P.parseBatchResponse('[1]\nfoo\n[2]\nbar\n[3]\nbaz', 2).ok, false);
 });
 
 test('parseBatchResponse：非字符串或非法输入返回 ok=false', () => {

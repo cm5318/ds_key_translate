@@ -72,10 +72,11 @@
       if (s.totalSegments === 0) {
         setStatus('页面上没有找到可翻译的文本。', 'warn');
       } else if (s.errorSegments > 0) {
-        setStatus(s.errorSegments + ' 段翻译失败，可再点「翻译整页」重试。', 'warn');
-      } else {
-        setStatus('翻译完成。', 'info');
-      }
+        const reasons = (s.errors || []).map((e) => e.message).filter(Boolean).join('；');
+          setStatus(s.errorSegments + ' 段翻译失败' + (reasons ? '（' + reasons + '）' : '') + '，可再点「翻译整页」重试。', 'warn');
+        } else {
+          setStatus('翻译完成。', 'info');
+        }
     }
   }
 
@@ -116,8 +117,11 @@
     });
   }
 
-  chrome.runtime.onMessage.addListener((message) => {
-    if (message && message.type === 'QT_PAGE_STATE') render(message.state);
+  chrome.runtime.onMessage.addListener((message, sender) => {
+    // 只渲染当前标签页的广播，忽略其它标签页的进度/模式/错误
+    if (message && message.type === 'QT_PAGE_STATE') {
+      if (sender && sender.tab && sender.tab.id === tabId) render(message.state);
+    }
   });
 
   chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {

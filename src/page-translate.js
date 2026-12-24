@@ -10,8 +10,8 @@
   const CLIENT_TIMEOUT_MS = 35000;
 
   const HOST_ID = 'quark-translate-page-root';
-  const MARK_ATTR = API.MARK_ATTR || 'data-qt-translated';
   const TRANS_ATTR = API.TRANS_ATTR || 'data-qt-page-translation';
+  const HOVER_HIDE_DELAY_MS = 150;
 
   // ---------- 状态 ----------
   let host = null;
@@ -22,14 +22,18 @@
   let currentMode = 'bilingual'; // full | bilingual | hover
   let records = [];     // 已翻译片段（含 translation）
   let segments = [];    // 本次运行的收集结果
+  let doneNodes = typeof Set === 'function' ? new Set() : null; // 已完成的节点（去重/识别未完成）
   let totalSegments = 0;
   let doneSegments = 0;
   let errorSegments = 0;
+  let errors = [];      // 去重后的失败原因 { code, message }
   let globalError = null; // { code, message, openOptions }
   let runId = 0;
   let canceled = false;
 
   let hoverMap = typeof WeakMap === 'function' ? new WeakMap() : null;
+  let hoverHideTimer = 0;
+  let hoverNode = null;
 
   // ---------- 基础工具 ----------
 
@@ -52,6 +56,7 @@
       doneSegments: doneSegments,
       totalSegments: totalSegments,
       errorSegments: errorSegments,
+      errors: errors.slice(),
       error: globalError,
     };
   }
@@ -157,6 +162,21 @@
     parent.appendChild(host);
   }
 
+  function ensureHost() {
+    if (!host || !host.parentNode) buildHost();
+  }
+
+  function removeHost() {
+    if (hoverHideTimer) {
+      clearTimeout(hoverHideTimer);
+      hoverHideTimer = 0;
+    }
+    if (host && host.parentNode) host.parentNode.removeChild(host);
+    host = null;
+    shadow = null;
+    tooltip = null;
+  }
+
   function isInsideTooltip(target) {
     if (!host || !shadow || !target) return false;
     if (target === host) return true;
@@ -176,25 +196,50 @@
     if (left + w > vp.width - 8) left = vp.width - 8 - w;
     left = clamp(left, 8, Math.max(8, vp.width - 8 - w));
 
-    const spaceBelow = vp.height - rect.bottom - 8;
-    let top = spaceBelow >= h ? rect.bottom + 8 : rect.top - h - 8;
+    // 与原文贴合（无间隙），鼠标可直接移入气泡
+    const spaceBelow = vp.height - rect.bottom;
+    let top = spaceBelow >= h ? rect.bottom : rect.top - h;
     top = clamp(top, 8, Math.max(8, vp.height - 8 - h));
 
     tooltip.style.left = Math.round(left) + 'px';
     tooltip.style.top = Math.round(top) + 'px';
   }
 
-  function showTooltip(translation, rect) {
+  function showTooltip(translation, rect, node) {
+    ensureHost();
+    if (hoverHideTimer) {
+      clearTimeout(hoverHideTimer);
+      hoverHideTimer = 0;
+    }
+    hoverNode = node;
     tooltip.textContent = translation;
     tooltip.hidden = false;
     positionTooltip(rect);
   }
 
-  function hideTooltip() {
-    if (tooltip) {
-      tooltip.hidden = true;
-      tooltip.textContent = '';
+  function hideTooltip(immediate) {
+    if (immediate) {
+      if (hoverHideTimer) {
+        clearTimeout(hoverHideTimer);
+        hoverHideTimer = 0;
+      }
+      if (tooltip) {
+        tooltip.hidden = true;
+        tooltip.textContent = '';
+      }
+      hoverNode = null;
+      return;
     }
+    // 延迟关闭：留出移入气泡的时间，移入会取消
+    if (hoverHideTimer) clearTimeout(hoverHideTimer);
+    hoverHideTimer = setTimeout(() => {
+      hoverHideTimer = 0;
+      if (tooltip) {
+        tooltip.hidden = true;
+        tooltip.textContent = '';
+      }
+      hoverNode = null;
+    }, HOVER_HIDE_DELAY_MS);
   }
 
   function rectOf(target) {
@@ -214,11 +259,11 @@
     return { left: 8, top: 8, right: vp.width - 8, bottom: vp.height - 8, width: vp.width - 16, height: vp.height - 16 };
   }
 
-  function findHoverTranslation(target) {
+  function findHoverNode(target) {
     if (!hoverMap) return null;
     let node = target && target.nodeType === 1 ? target : target && target.parentElement;
     while (node && node.nodeType === 1) {
-      if (hoverMap.has(node)) return hoverMap.get(node);
+      if (hoverMap.has(node)) return node;
       node = node.parentNode;
     }
     return null;
@@ -247,17 +292,20 @@
     }
   }
 
-  function markTranslated(seg) {
-    if (seg.kind === 'element') {
-      if (typeof seg.node.setAttribute === 'function') seg.node.setAttribute(MARK_ATTR, '1');
-    } else if (seg.node.parentNode && seg.node.parentNode.nodeType === 1) {
-      if (typeof seg.node.parentNode.setAttribute === 'function') seg.node.parentNode.setAttribute(MARK_ATTR, '1');
-    }
-  }
-
   function renderFull(seg) {
-    if (seg.kind === 'element') seg.node.textContent = seg.translation;
-    else seg.node.nodeValue = seg.translation;
+    if (seg.kind === 'element') {
+      if (seg.fullSafe) {
+        seg.node.textContent = seg.translation;
+        seg.renderedFull = true;
+        return;
+      }
+      // 含行内元素（b/a/code 等）或非纯文本：不能 textContent 替换，退回插入译文块
+      renderBilingual(seg);
+      return;
+    }
+    // 文本节点：nodeValue 替换，还原时写回 rawText
+    seg.node.nodeValue = seg.translation;
+    seg.renderedFull = true;
   }
 
   function renderBilingual(seg) {
@@ -268,41 +316,38 @@
     applyBilingualStyles(div);
     seg.node.parentNode.insertBefore(div, seg.node.nextSibling);
     seg.translationEl = div;
+    seg.renderedFull = false;
   }
 
   function renderHover(seg) {
     if (!hoverMap) return;
     const target = seg.kind === 'element' ? seg.node : seg.node.parentNode;
     if (target && target.nodeType === 1) hoverMap.set(target, seg.translation);
+    seg.renderedFull = false;
   }
 
   function renderSegment(seg, mode) {
     if (mode === 'full') renderFull(seg);
     else if (mode === 'bilingual') renderBilingual(seg);
     else renderHover(seg);
-    markTranslated(seg);
   }
 
-  /** 撤销当前模式的渲染：移除注入的译文块、恢复原文，但保留 records（用于切模式重排）。 */
+  /** 撤销当前模式的渲染：只恢复自己改过的文本、移除自己注入的节点，绝不复用 cloneNode 替换原节点。 */
   function undoRender() {
     for (const seg of records) {
-      if (seg.kind === 'element') {
-        const fresh = seg.clone.cloneNode(true);
-        if (seg.node.parentNode) seg.node.parentNode.replaceChild(fresh, seg.node);
-        seg.node = fresh;
-      } else {
-        seg.node.nodeValue = seg.rawText;
-        if (seg.node.parentNode && seg.node.parentNode.nodeType === 1) {
-          seg.node.parentNode.removeAttribute(MARK_ATTR);
-        }
+      if (seg.renderedFull) {
+        if (seg.kind === 'element') seg.node.textContent = seg.rawText;
+        else seg.node.nodeValue = seg.rawText;
+        seg.renderedFull = false;
       }
       if (seg.translationEl && seg.translationEl.parentNode) {
         seg.translationEl.parentNode.removeChild(seg.translationEl);
+        seg.translationEl = null;
       }
-      seg.translationEl = null;
     }
     hoverMap = typeof WeakMap === 'function' ? new WeakMap() : null;
-    hideTooltip();
+    hoverNode = null;
+    hideTooltip(true);
   }
 
   function renderAll(mode) {
@@ -313,16 +358,29 @@
 
   function applySegment(seg, translation) {
     seg.translation = translation;
-    if (seg.kind === 'element') seg.clone = seg.node.cloneNode(true);
     records.push(seg);
+    if (doneNodes) doneNodes.add(seg.node);
     renderSegment(seg, currentMode);
     doneSegments += 1;
     broadcast();
   }
 
-  function markSegmentFailed() {
+  function recordError(code, message) {
+    if (!errors.some((e) => e.code === code)) {
+      errors.push({ code: code, message: message || '翻译失败，请稍后重试。' });
+    }
+  }
+
+  function markSegmentFailed(code, message) {
     errorSegments += 1;
+    recordError(code || 'UNKNOWN', message);
     broadcast();
+  }
+
+  function markBatchFailed(batch, result) {
+    for (let i = 0; i < batch.length; i += 1) {
+      markSegmentFailed(result && result.code, result && result.message);
+    }
   }
 
   function failGlobal(result) {
@@ -346,14 +404,14 @@
 
     if (!result.ok) {
       if (result.openOptions) failGlobal(result);
-      else markSegmentFailed();
+      else markSegmentFailed(result.code, result.message);
       return;
     }
     const parsed = API.parseBatchResponse(result.translation, 1);
     if (parsed.ok && parsed.translations[0]) {
       applySegment(seg, parsed.translations[0]);
     } else {
-      markSegmentFailed();
+      markSegmentFailed('BAD_RESPONSE', 'DeepSeek 返回的数据无法解析，请稍后重试。');
     }
   }
 
@@ -367,7 +425,7 @@
     if (!result.ok) {
       if (result.openOptions) { failGlobal(result); return; }
       // 其它错误（429/402/5xx/超时/截断等）：只标这一批，其余继续
-      for (let i = 0; i < batch.length; i += 1) markSegmentFailed();
+      markBatchFailed(batch, result);
       return;
     }
 
@@ -377,12 +435,12 @@
       return;
     }
 
-    // 段数对不上：整批重试一次
+    // 编号异常（重复/缺号/越界/空段/行首 [N]）：整批重试一次
     result = await sendToBackground({ type: 'QT_TRANSLATE_BATCH', text: text });
     if (myRun !== runId) return;
     if (!result.ok) {
       if (result.openOptions) { failGlobal(result); return; }
-      for (let i = 0; i < batch.length; i += 1) markSegmentFailed();
+      markBatchFailed(batch, result);
       return;
     }
     parsed = API.parseBatchResponse(result.translation, batch.length);
@@ -403,7 +461,7 @@
       if (myRun !== runId) return;
       const t = translations[i];
       if (t) applySegment(batch[i], t);
-      else markSegmentFailed();
+      else markSegmentFailed('BAD_RESPONSE', 'DeepSeek 返回的数据无法解析，请稍后重试。');
     }
   }
 
@@ -424,20 +482,29 @@
   function startTranslate() {
     if (state === 'translating') return { ok: true, started: false, state: snapshot() };
 
+    ensureHost();
     runId += 1;
     const myRun = runId;
     canceled = false;
     globalError = null;
 
-    segments = typeof API.collectSegments === 'function'
+    const collected = typeof API.collectSegments === 'function'
       ? API.collectSegments(document.body)
       : [];
+    segments = doneNodes ? collected.filter((s) => !doneNodes.has(s.node)) : collected;
 
     if (segments.length === 0) {
+      if (doneNodes && doneNodes.size > 0) {
+        // 已全部翻完：保持完成态，不清空进度
+        state = 'done';
+        broadcast();
+        return { ok: true, started: false, state: snapshot() };
+      }
       state = 'done';
       totalSegments = 0;
       doneSegments = 0;
       errorSegments = 0;
+      errors = [];
       broadcast();
       return { ok: false, code: 'EMPTY', message: '页面上没有找到可翻译的文本。', openOptions: false };
     }
@@ -445,6 +512,7 @@
     totalSegments = segments.length;
     doneSegments = 0;
     errorSegments = 0;
+    errors = [];
     state = 'translating';
     broadcast();
 
@@ -479,41 +547,54 @@
     undoRender();
     records = [];
     segments = [];
+    if (doneNodes) doneNodes.clear();
     doneSegments = 0;
     totalSegments = 0;
     errorSegments = 0;
+    errors = [];
     globalError = null;
     state = 'idle';
+    removeHost();
     broadcast();
   }
 
   // ---------- 事件 ----------
 
   function onMouseOver(event) {
-    if (!tooltip) return;
     const target = event.target;
     if (!target || target.nodeType !== 1) return;
-    if (isInsideTooltip(target)) return;
-    const translation = findHoverTranslation(target);
-    if (translation) showTooltip(translation, rectOf(target));
+    if (isInsideTooltip(target)) {
+      // 鼠标进入气泡：取消延迟关闭，保持显示
+      if (hoverHideTimer) {
+        clearTimeout(hoverHideTimer);
+        hoverHideTimer = 0;
+      }
+      return;
+    }
+    const node = findHoverNode(target);
+    if (node) showTooltip(hoverMap.get(node), rectOf(node), node);
   }
 
   function onMouseOut(event) {
     const to = event.relatedTarget;
     if (to && to.nodeType === 1) {
-      if (isInsideTooltip(to)) return;
-      if (findHoverTranslation(to)) return;
+      if (isInsideTooltip(to)) return; // 移入气泡：保持
+      if (findHoverNode(to)) return;   // 移到另一个已译节点
     }
-    hideTooltip();
+    hideTooltip(false);
   }
 
   function onScrollCapture(event) {
     if (isInsideTooltip(event.target)) return;
-    hideTooltip();
+    if (tooltip && !tooltip.hidden && hoverNode) {
+      positionTooltip(rectOf(hoverNode));
+    }
   }
 
   function onResize() {
-    hideTooltip();
+    if (tooltip && !tooltip.hidden && hoverNode) {
+      positionTooltip(rectOf(hoverNode));
+    }
   }
 
   // ---------- 消息协议 ----------

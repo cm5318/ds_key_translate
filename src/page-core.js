@@ -6,7 +6,6 @@
 
   const BATCH_TARGET_CHARS = 1200; // 每批打包的目标字符数（按码点计）
   const CONCURRENCY = 2;           // 并发请求上限
-  const MARK_ATTR = 'data-qt-translated';      // 已翻译节点的标记
   const TRANS_ATTR = 'data-qt-page-translation'; // 注入的译文块标记
 
   const SKIP_TAGS = new Set([
@@ -29,8 +28,8 @@
     return /\p{L}/u.test(t);
   }
 
-  /** 元素是否整体跳过（脚本、样式、表单控件、代码块、可编辑区、已翻译、translate=no 等）。 */
-  function isSkipElement(el) {
+  /** 受保护元素：脚本/样式/表单控件/代码块/可编辑区/禁止翻译区（不含我们注入的译文块标记）。 */
+  function isProtectedElement(el) {
     if (!el || el.nodeType !== 1) return false;
     const tag = (el.tagName || '').toUpperCase();
     if (SKIP_TAGS.has(tag)) return true;
@@ -39,16 +38,20 @@
       if (ce === 'true' || ce === '') return true;
       if (el.getAttribute('translate') === 'no') return true;
     }
-    if (typeof el.hasAttribute === 'function') {
-      if (el.hasAttribute(MARK_ATTR) || el.hasAttribute(TRANS_ATTR)) return true;
-    }
     return false;
   }
 
-  /** 元素是否可见（hidden、内联或计算样式里的 display/visibility 隐藏）。 */
+  /** 是否整体跳过：受保护元素，或我们注入的译文块（避免二次收集）。 */
+  function isSkipElement(el) {
+    if (isProtectedElement(el)) return true;
+    return typeof el.hasAttribute === 'function' && el.hasAttribute(TRANS_ATTR);
+  }
+
+  /** 元素是否可见（hidden / aria-hidden / 内联或计算样式里的 display/visibility 隐藏）。 */
   function isVisible(el) {
     if (!el || el.nodeType !== 1) return true;
     if (el.hidden) return false;
+    if (typeof el.getAttribute === 'function' && el.getAttribute('aria-hidden') === 'true') return false;
     const style = el.style || {};
     if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') {
       return false;
@@ -78,7 +81,7 @@
   }
 
   /**
-   * 展平一个元素内的可见文本（跳过被整体跳过的子元素），用于合批与判断“叶子块”。
+   * 展平一个元素内的可见文本（跳过受保护子树与不可见后代），用于合批与判断“叶子块”。
    * 内联 <code>/<a>/<b>/<em> 等的文本会被保留（批翻译 prompt 要求代码/链接原样）。
    */
   function collectDirectText(el) {
@@ -91,6 +94,7 @@
       }
       if (node.nodeType !== 1) return;
       if (isSkipElement(node)) return;
+      if (!isVisible(node)) return;
       if ((node.tagName || '').toUpperCase() === 'BR') {
         out += '\n';
         return;
@@ -99,6 +103,19 @@
     }
     walk(el);
     return out;
+  }
+
+  /** 元素内是否有受保护子树（表单/代码块/translate=no/可编辑区等）。 */
+  function hasProtectedDescendant(el) {
+    function walk(node) {
+      for (const child of node.childNodes || []) {
+        if (child.nodeType !== 1) continue;
+        if (isProtectedElement(child)) return true;
+        if (walk(child)) return true;
+      }
+      return false;
+    }
+    return walk(el);
   }
 
   function hasTextInBlock(el) {
@@ -117,12 +134,22 @@
     return true;
   }
 
+  /** 纯文本元素：没有任何元素子节点 → 全文模式可安全 textContent 替换并无损还原。 */
+  function isPureTextElement(el) {
+    for (const child of el.childNodes || []) {
+      if (child.nodeType === 1) return false;
+    }
+    return true;
+  }
+
   /**
    * 从 root 起收集可翻译的片段。
-   * 返回 [{ kind:'element', node, text } | { kind:'text', node, text, rawText }]。
-   * - element：叶子块元素（段落/标题/列表项/表格单元格/引用等），text 是展平后的文本。
+   * 返回 [{ kind:'element', node, text, rawText, fullSafe } | { kind:'text', node, text, rawText }]。
+   * - element：叶子块元素（段落/标题/列表项/表格单元格/引用等），text 是展平后的文本，
+   *   rawText 是原文（全文模式还原用），fullSafe 表示全文模式可安全替换。
    * - text：非叶子块容器里的“游离/引导”文本节点，rawText 保留原文用于还原。
-   * 跳过：跳过标签、contenteditable、translate=no、已翻译/已注入节点、不可见节点、纯空白/纯符号文本。
+   * 跳过：受保护标签、contenteditable、translate=no、注入译文块、不可见节点、纯空白/纯符号文本；
+   * 含受保护子树的叶子块不整块展平（避免全文模式删掉表单/代码），改为向下遍历、文本节点单独成段。
    */
   function collectSegments(root) {
     const segments = [];
@@ -140,11 +167,20 @@
       if (!isVisible(node)) return;
       const tag = (node.tagName || '').toUpperCase();
       if (BLOCK_TAGS.has(tag) && isLeafBlock(node)) {
-        const text = normalizeText(collectDirectText(node));
-        if (hasMeaningfulText(text)) {
-          segments.push({ kind: 'element', node: node, text: text });
+        if (!hasProtectedDescendant(node)) {
+          const text = normalizeText(collectDirectText(node));
+          if (hasMeaningfulText(text)) {
+            segments.push({
+              kind: 'element',
+              node: node,
+              text: text,
+              rawText: node.textContent || '',
+              fullSafe: isPureTextElement(node),
+            });
+          }
+          return;
         }
-        return;
+        // 含受保护子树 → 不整块展平，向下遍历（文本节点成段，受保护子树跳过）
       }
       for (const child of node.childNodes || []) walk(child);
     }
@@ -181,37 +217,55 @@
   }
 
   /**
-   * 解析模型返回的编号译文。
-   * 规则：以独占一行（或行首）的 [N] 作为段落起始；后续行直到下一个 [N] 都算该段译文。
-   * 返回 { ok, translations }：translations 与输入一一对应（1..expectedCount），
-   * ok=false 表示段数对不上或某段缺失（调用方据此降级）。
+   * 解析模型返回的编号译文（严格模式）。
+   * 以行首的 [N] 作为段落起始；后续行直到下一个 [N] 都算该段译文。
+   * 只有“编号恰好是 1..expectedCount 各一次、顺序递增、无重复/缺号/越界、每段非空”才算 ok:true；
+   * 任一异常（含译文内容里行首出现的 [N] 造成重复/越界/缺号）都返回 ok:false，由调用方重试/拆单段。
    */
   function parseBatchResponse(raw, expectedCount) {
     const count = typeof expectedCount === 'number' && expectedCount > 0 ? expectedCount : 0;
     const translations = new Array(count).fill(null);
     if (typeof raw !== 'string' || count === 0) return { ok: false, translations: translations };
 
-    const buffers = new Map();
-    let current = -1;
+    const sections = [];
+    let current = null;
     for (const line of raw.split(/\r?\n/)) {
       const m = /^\[(\d{1,4})\][ \t]*(.*)$/.exec(line);
       if (m) {
-        current = Number(m[1]);
-        if (!buffers.has(current)) buffers.set(current, []);
-        if (m[2]) buffers.get(current).push(m[2]);
+        current = { index: Number(m[1]), lines: [] };
+        if (m[2]) current.lines.push(m[2]);
+        sections.push(current);
         continue;
       }
-      if (current > 0 && buffers.has(current)) buffers.get(current).push(line);
+      if (current) current.lines.push(line);
     }
 
-    for (const [idx, parts] of buffers) {
-      if (idx >= 1 && idx <= count) {
-        translations[idx - 1] = parts.join('\n').trim();
+    // 严格校验：编号必须恰好 1..count，各一次，顺序递增
+    if (sections.length === count) {
+      let ok = true;
+      for (let i = 0; i < count; i += 1) {
+        const sec = sections[i];
+        if (!sec || sec.index !== i + 1) {
+          ok = false;
+          break;
+        }
+        const text = sec.lines.join('\n').trim();
+        if (!text) {
+          ok = false;
+          break;
+        }
+        translations[i] = text;
+      }
+      return { ok: ok, translations: translations };
+    }
+
+    // 数量对不上（重复/缺号）→ 失败，但仍尽力填充用于调试
+    for (const sec of sections) {
+      if (sec.index >= 1 && sec.index <= count) {
+        translations[sec.index - 1] = sec.lines.join('\n').trim();
       }
     }
-
-    const ok = translations.every((t, i) => typeof t === 'string' && t.length > 0);
-    return { ok: ok, translations: translations };
+    return { ok: false, translations: translations };
   }
 
   /** 以固定并发上限运行队列；worker(item) 返回 Promise，全部完成后 resolve。 */
@@ -234,12 +288,14 @@
   globalThis.__QT_PAGE__ = {
     BATCH_TARGET_CHARS: BATCH_TARGET_CHARS,
     CONCURRENCY: CONCURRENCY,
-    MARK_ATTR: MARK_ATTR,
     TRANS_ATTR: TRANS_ATTR,
     hasMeaningfulText: hasMeaningfulText,
+    isProtectedElement: isProtectedElement,
     isSkipElement: isSkipElement,
     isVisible: isVisible,
     normalizeText: normalizeText,
+    hasProtectedDescendant: hasProtectedDescendant,
+    isPureTextElement: isPureTextElement,
     collectSegments: collectSegments,
     packBatches: packBatches,
     buildBatchText: buildBatchText,

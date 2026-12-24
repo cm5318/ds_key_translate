@@ -61,6 +61,7 @@ class FakeElement {
       setProperty(name, value) { this[name] = value; },
       removeProperty(name) { delete this[name]; },
     };
+      this.listeners = new Map();
   }
   get children() { return this.childNodes.filter((c) => c.nodeType === 1); }
   get nextSibling() {
@@ -140,6 +141,15 @@ class FakeElement {
       if (c.nodeType === 1 && c.contains(node)) return true;
     }
     return false;
+  }
+  addEventListener(type, fn) {
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(fn);
+  }
+  removeEventListener(type, fn) {
+    const arr = this.listeners.get(type) || [];
+    const i = arr.indexOf(fn);
+    if (i !== -1) arr.splice(i, 1);
   }
 }
 
@@ -283,7 +293,11 @@ test.beforeEach(resetPage);
 
 // ---------- 测试 ----------
 
-test('初始化：整页翻译 host 挂进 shadow，注入 page 样式', () => {
+test('初始化与还原：host 挂进 shadow 注入样式，还原后彻底移除', () => {
+  // beforeEach 的 RESTORE 会移除 host；START 会 ensureHost 重建
+  setBody(pEl('Hello'));
+  responder = okResponder;
+  sendContent({ type: 'QT_PAGE_START' });
   const host = documentMock.getElementById('quark-translate-page-root');
   assert.ok(host, 'host 应存在');
   assert.equal(host.parentNode, htmlEl);
@@ -295,6 +309,9 @@ test('初始化：整页翻译 host 挂进 shadow，注入 page 样式', () => {
   const tooltip = getTooltip();
   assert.ok(tooltip);
   assert.equal(tooltip.hidden, true);
+
+  sendContent({ type: 'QT_PAGE_RESTORE' });
+  assert.equal(documentMock.getElementById('quark-translate-page-root'), null, '还原应移除 host/shadow/气泡');
 });
 
 test('START：收集段落、发 QT_TRANSLATE_BATCH、进度走到完成', async () => {
@@ -326,7 +343,6 @@ test('bilingual 模式：译文块插在原文下方，还原整块删掉', asyn
   assert.equal(div.getAttribute('data-qt-page-translation'), '1');
   assert.equal(div.textContent, '译(Hello world)');
   assert.equal(p1.textContent, 'Hello world', '原文应保留');
-  assert.equal(p1.getAttribute('data-qt-translated'), '1');
 
   sendContent({ type: 'QT_PAGE_RESTORE' });
   assert.equal(bodyEl.childNodes.length, 3, '译文块应被删除');
@@ -341,7 +357,6 @@ test('full 模式：替换 textContent，还原恢复原文', async () => {
   await sleep(5);
 
   assert.equal(bodyEl.childNodes[0].textContent, '译(Hello world)');
-  assert.equal(bodyEl.childNodes[0].getAttribute('data-qt-translated'), '1');
 
   sendContent({ type: 'QT_PAGE_RESTORE' });
   assert.equal(bodyEl.childNodes.length, 3);
@@ -366,7 +381,8 @@ test('hover 模式：页面只显示原文，hover 浮出译文，移开收起',
   assert.equal(tooltip.textContent, '译(Hello world)');
 
   fireDocument('mouseout', { relatedTarget: null });
-  assert.equal(getTooltip().hidden, true);
+  await sleep(200);
+    assert.equal(getTooltip().hidden, true, '移开原文后延迟收起');
 });
 
 test('切模式重排不重发请求', async () => {
@@ -415,9 +431,9 @@ test('取消：已翻的段落保留，不翻译未翻段落', async () => {
   assert.equal(state.status, 'canceled');
   assert.equal(state.doneSegments, 1, '只保留已翻译的第一段');
   assert.equal(state.totalSegments, 3);
-  assert.equal(p1.getAttribute('data-qt-translated'), '1', '第一段已标记');
-  assert.equal(p2.getAttribute('data-qt-translated'), null, '第二段未翻译');
-  assert.equal(p3.getAttribute('data-qt-translated'), null, '第三段未翻译');
+  assert.ok(p1.nextSibling && p1.nextSibling.tagName === 'DIV', '第一段已插入译文块');
+  assert.equal(p2.nextSibling, p3, '第二段后不应有译文块');
+  assert.equal(p3.nextSibling, null, '第三段后不应有译文块');
 });
 
 test('单批失败不影响其它批：失败的段落不标记，其余正常翻译', async () => {
@@ -438,9 +454,10 @@ test('单批失败不影响其它批：失败的段落不标记，其余正常�
   assert.equal(state.status, 'done');
   assert.equal(state.doneSegments, 2);
   assert.equal(state.errorSegments, 1);
-  assert.equal(p1.getAttribute('data-qt-translated'), '1');
-  assert.equal(p2.getAttribute('data-qt-translated'), null, '失败段落不标记');
-  assert.equal(p3.getAttribute('data-qt-translated'), '1');
+  assert.ok(p1.nextSibling && p1.nextSibling.tagName === 'DIV', '第一段有译文块');
+  assert.equal(p2.nextSibling, p3, '失败段落无译文块');
+  assert.ok(p3.nextSibling && p3.nextSibling.tagName === 'DIV', '第三段有译文块');
+  assert.deepEqual(state.errors, [{ code: 'RATE_LIMIT', message: '请求太频繁' }], '保留具体错误码与提示');
 });
 
 test('NO_KEY 中止整页翻译并标记可打开设置页', async () => {
@@ -469,8 +486,10 @@ test('重复点「翻译整页」不重复请求已翻译段落', async () => {
   const again = sendContent({ type: 'QT_PAGE_START' });
   await sleep(5);
   assert.equal(batchRequests().length, 1, '不应再发请求');
-  assert.equal(again.res.ok, false);
-  assert.equal(again.res.code, 'EMPTY');
+  assert.equal(again.res.ok, true, '已翻完再点应返回成功（完成态）');
+  assert.equal(again.res.started, false);
+  assert.equal(again.res.state.status, 'done');
+  assert.equal(again.res.state.doneSegments, 3);
 });
 
 test('并发上限：同一时刻在途批请求不超过 2', async () => {
@@ -496,4 +515,111 @@ test('并发上限：同一时刻在途批请求不超过 2', async () => {
   sendContent({ type: 'QT_PAGE_CANCEL' });
   while (pending.length) pending.shift().cb({ ok: true, translation: '' });
   await sleep(5);
+});
+
+test('full 模式不删除受保护子树：混合块拆成文本段，只替换可翻文本', async () => {
+const div = new FakeElement('DIV');
+div.appendChild(new FakeText('Hello'));
+div.appendChild(new FakeElement('INPUT'));
+const pre = new FakeElement('PRE');
+pre.appendChild(new FakeText('code'));
+div.appendChild(pre);
+const noTrans = new FakeElement('SPAN');
+noTrans.setAttribute('translate', 'no');
+noTrans.appendChild(new FakeText('Keep'));
+div.appendChild(noTrans);
+setBody(div);
+sendContent({ type: 'QT_PAGE_SET_MODE', mode: 'full' });
+responder = okResponder;
+sendContent({ type: 'QT_PAGE_START' });
+await sleep(5);
+
+assert.equal(div.childNodes[0].nodeValue, '译(Hello)');
+assert.ok(div.childNodes.some((c) => c.nodeType === 1 && c.tagName === 'INPUT'), 'input 不应被删');
+assert.ok(div.childNodes.some((c) => c.nodeType === 1 && c.tagName === 'PRE'), 'pre 不应被删');
+const span = div.childNodes.find((c) => c.nodeType === 1 && c.tagName === 'SPAN');
+assert.equal(span.textContent, 'Keep', 'translate=no 不应被删');
+});
+
+test('full 模式对含行内元素的块退回插入译文块，不破坏行内结构', async () => {
+const p1 = new FakeElement('P');
+p1.appendChild(new FakeText('Run '));
+const code = new FakeElement('CODE');
+code.appendChild(new FakeText('npm i'));
+p1.appendChild(code);
+setBody(p1);
+sendContent({ type: 'QT_PAGE_SET_MODE', mode: 'full' });
+responder = okResponder;
+sendContent({ type: 'QT_PAGE_START' });
+await sleep(5);
+
+assert.equal(p1.textContent, 'Run npm i', '原文与行内 code 保留');
+assert.ok(p1.nextSibling && p1.nextSibling.tagName === 'DIV', '应插入译文块');
+assert.equal(p1.nextSibling.textContent, '译(Run npm i)');
+});
+
+test('还原不复用 cloneNode：节点身份与事件监听保留', async () => {
+const p1 = pEl('Hello world');
+let clicks = 0;
+p1.addEventListener('click', () => { clicks += 1; });
+setBody(p1, pEl('Second paragraph'));
+sendContent({ type: 'QT_PAGE_SET_MODE', mode: 'full' });
+responder = okResponder;
+sendContent({ type: 'QT_PAGE_START' });
+await sleep(5);
+assert.equal(p1.textContent, '译(Hello world)');
+
+sendContent({ type: 'QT_PAGE_RESTORE' });
+assert.equal(bodyEl.childNodes[0], p1, '还原应保持原节点对象（不 clone 替换）');
+assert.equal(p1.textContent, 'Hello world');
+assert.equal(p1.listeners.get('click').length, 1, '事件监听应保留');
+});
+
+test('悬停气泡：移出原文后进入气泡保持显示，移开延迟收起', async () => {
+const p1 = pEl('Hello world');
+setBody(p1, pEl('Second paragraph'));
+sendContent({ type: 'QT_PAGE_SET_MODE', mode: 'hover' });
+responder = okResponder;
+sendContent({ type: 'QT_PAGE_START' });
+await sleep(5);
+
+fireDocument('mouseover', { target: p1 });
+assert.equal(getTooltip().hidden, false);
+
+fireDocument('mouseout', { relatedTarget: null });
+const host = documentMock.getElementById('quark-translate-page-root');
+fireDocument('mouseover', { target: host });
+await sleep(200);
+assert.equal(getTooltip().hidden, false, '移入气泡后应保持显示');
+
+fireDocument('mouseout', { relatedTarget: bodyEl });
+await sleep(200);
+assert.equal(getTooltip().hidden, true, '移开气泡后延迟收起');
+});
+
+test('游离文本成功后不标记父容器：未完成子段可被再次翻译', async () => {
+const div = new FakeElement('DIV');
+const leadText = new FakeText('Lead');
+div.appendChild(leadText);
+const pChild = bigEl('x', 1300); // 超 1200 → 独占一批
+div.appendChild(pChild);
+setBody(div);
+
+responder = (message) => {
+  if (message.text.includes('xxx')) return { ok: false, code: 'RATE_LIMIT', message: '请求太频繁', openOptions: false };
+  return { ok: true, translation: okBatch(message) };
+};
+sendContent({ type: 'QT_PAGE_START' });
+await sleep(10);
+const state1 = sendContent({ type: 'QT_PAGE_GET_STATE' }).res.state;
+assert.equal(state1.doneSegments, 1, '只有游离文本成功');
+assert.equal(state1.errorSegments, 1);
+
+responder = okResponder;
+sendContent({ type: 'QT_PAGE_START' });
+await sleep(10);
+const state2 = sendContent({ type: 'QT_PAGE_GET_STATE' }).res.state;
+assert.equal(state2.status, 'done');
+assert.equal(state2.doneSegments, 1, '补齐未完成的子段');
+assert.equal(state2.errorSegments, 0);
 });
