@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { translateText } from '../src/lib/translate.js';
+import { translateText, translateBatch } from '../src/lib/translate.js';
 import { ENDPOINT, MAX_TEXT_LENGTH } from '../src/lib/constants.js';
 
 function mockFetch(handler) {
@@ -150,4 +150,31 @@ test('超时 → TIMEOUT', async () => {
   const res = await translateText({ text: 'Hello', apiKey: 'sk-test', fetchImpl, timeoutMs: 20 });
   assert.equal(res.ok, false);
   assert.equal(res.code, 'TIMEOUT');
+});
+
+test('translateBatch：不设长度上限，超 2000 字符仍发请求，用批翻译请求体', async () => {
+  const big = '[1]\n' + 'a'.repeat(2500);
+  const fetchImpl = mockFetch(() => okResponse('[1]\n你好'));
+  const res = await translateBatch({ text: big, apiKey: 'sk-test', fetchImpl });
+  assert.deepEqual(res, { ok: true, translation: '[1]\n你好' });
+  assert.equal(fetchImpl.calls.length, 1);
+  const body = JSON.parse(fetchImpl.calls[0].init.body);
+  assert.equal(body.messages[1].content, big);
+  assert.match(body.messages[0].content, /编号/);
+});
+
+test('translateBatch：空文本 → EMPTY，不发请求', async () => {
+  const fetchImpl = mockFetch(() => okResponse('x'));
+  const res = await translateBatch({ text: '   \n ', apiKey: 'sk-test', fetchImpl });
+  assert.equal(res.ok, false);
+  assert.equal(res.code, 'EMPTY');
+  assert.equal(fetchImpl.calls.length, 0);
+});
+
+test('translateBatch：没有 key → NO_KEY，不发请求', async () => {
+  const fetchImpl = mockFetch(() => okResponse('x'));
+  const res = await translateBatch({ text: '[1]\nHello', apiKey: '   ', fetchImpl });
+  assert.equal(res.ok, false);
+  assert.equal(res.code, 'NO_KEY');
+  assert.equal(fetchImpl.calls.length, 0);
 });

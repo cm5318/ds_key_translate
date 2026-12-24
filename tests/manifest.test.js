@@ -22,15 +22,21 @@ test('manifest.json 是合法 JSON 且 MV3 字段齐全', () => {
   assert.equal(manifest.content_scripts.length, 1);
   assert.deepEqual(manifest.content_scripts[0].matches, ['<all_urls>']);
   // styles.js 先于 content.js 加载，把样式文本挂到 content script 的全局上
-  assert.deepEqual(manifest.content_scripts[0].js, ['src/styles.js', 'src/content.js']);
+  assert.deepEqual(manifest.content_scripts[0].js, [
+    'src/styles.js',
+    'src/content.js',
+    'src/page-styles.js',
+    'src/page-core.js',
+    'src/page-translate.js',
+  ]);
   assert.equal(manifest.content_scripts[0].css, undefined);
   // 样式通过 adoptedStyleSheets 注入 shadow，不再暴露 web_accessible_resources
   assert.equal(manifest.web_accessible_resources, undefined);
   assert.equal(existsSync(join(root, 'src/content.css')), false, 'content.css 已移除');
 
   assert.equal(manifest.options_ui.page, 'src/options.html');
-  assert.ok(manifest.action, '应有 action，点图标打开设置页');
-  assert.ok(!manifest.action.default_popup, '不用 popup，点图标直接打开设置页');
+  assert.ok(manifest.action, '应有 action');
+  assert.equal(manifest.action.default_popup, 'src/popup.html', '点图标打开 popup 面板');
   assert.ok(manifest.action.default_icon, 'action 应有 default_icon');
   for (const size of ['16', '32', '48', '128']) {
     assert.ok(manifest.icons[size], `icons 应包含 ${size}`);
@@ -42,6 +48,7 @@ test('manifest 引用的文件都存在', () => {
   const files = [
     manifest.background.service_worker,
     manifest.options_ui.page,
+    manifest.action.default_popup,
     ...manifest.content_scripts[0].js,
     ...Object.values(manifest.icons),
     ...Object.values(manifest.action.default_icon),
@@ -86,7 +93,15 @@ test('零第三方依赖、不加载远程脚本或 CDN', () => {
 });
 
 test('不用 innerHTML 拼接内容，不用 eval', () => {
-  for (const rel of ['src/content.js', 'src/options.js', 'src/background.js']) {
+  for (const rel of [
+    'src/content.js',
+    'src/options.js',
+    'src/background.js',
+    'src/popup.js',
+    'src/page-core.js',
+    'src/page-styles.js',
+    'src/page-translate.js',
+  ]) {
     const text = readText(rel);
     assert.ok(!/innerHTML|outerHTML|insertAdjacentHTML|document\.write/.test(text), `${rel} 不应使用 innerHTML 等`);
     assert.ok(!/\beval\s*\(|new Function\s*\(/.test(text), `${rel} 不应使用 eval`);
@@ -97,6 +112,14 @@ test('options.html 不含内联脚本，也不加载远程资源', () => {
   const html = readText('src/options.html');
   assert.ok(!/<script(?![^>]*\bsrc=)/i.test(html), '不应有内联 <script>');
   assert.ok(/<script\s+src="options\.js"><\/script>/.test(html));
+  assert.ok(!/<script[^>]+src=["']https?:/i.test(html), '不应加载远程脚本');
+  assert.ok(!/<link[^>]+href=["']https?:/i.test(html), '不应加载远程样式');
+});
+
+test('popup.html 不含内联脚本，也不加载远程资源', () => {
+  const html = readText('src/popup.html');
+  assert.ok(!/<script(?![^>]*\bsrc=)/i.test(html), '不应有内联 <script>');
+  assert.ok(/<script\s+src="popup\.js"><\/script>/.test(html));
   assert.ok(!/<script[^>]+src=["']https?:/i.test(html), '不应加载远程脚本');
   assert.ok(!/<link[^>]+href=["']https?:/i.test(html), '不应加载远程样式');
 });

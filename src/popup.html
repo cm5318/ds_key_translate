@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>夸克划词翻译</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #ffffff;
+      --fg: #1f2328;
+      --muted: #5b6472;
+      --border: #d9dde3;
+      --accent: #2563eb;
+      --accent-fg: #ffffff;
+      --track: #eef0f3;
+      --warn: #b45309;
+      --error: #b42318;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #222429;
+        --fg: #eceef1;
+        --muted: #a3a8b3;
+        --border: #3a3e46;
+        --accent: #3b82f6;
+        --accent-fg: #ffffff;
+        --track: #33363c;
+        --warn: #fbbf24;
+        --error: #fca5a5;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      width: 300px;
+      margin: 0;
+      padding: 14px;
+      background: var(--bg);
+      color: var(--fg);
+      font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+    .title {
+      margin: 0 0 12px;
+      font-size: 15px;
+      font-weight: 700;
+    }
+    .seg {
+      display: flex;
+      gap: 0;
+      margin-bottom: 12px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+    }
+    .seg button {
+      flex: 1 1 0;
+      height: 32px;
+      padding: 0;
+      border: 0;
+      border-right: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--muted);
+      font: inherit;
+      cursor: pointer;
+    }
+    .seg button:last-child { border-right: 0; }
+    .seg button.active {
+      background: var(--accent);
+      color: var(--accent-fg);
+      font-weight: 600;
+    }
+    .progress {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .bar {
+      flex: 1 1 auto;
+      height: 6px;
+      border-radius: 3px;
+      background: var(--track);
+      overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%;
+      width: 0;
+      border-radius: 3px;
+      background: var(--accent);
+      transition: width 0.15s ease;
+    }
+    .progress-text {
+      color: var(--muted);
+      font-size: 12px;
+      white-space: nowrap;
+    }
+    .status {
+      margin: 0 0 10px;
+      min-height: 20px;
+      color: var(--muted);
+      word-break: break-word;
+    }
+    .status[data-tone="error"] { color: var(--error); }
+    .status[data-tone="warn"] { color: var(--warn); }
+    .row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    button.act {
+      height: 34px;
+      padding: 0 12px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--bg);
+      color: var(--fg);
+      font: inherit;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    button.act:hover { background: var(--track); }
+    button.act:disabled { opacity: 0.5; cursor: default; }
+    button.act.primary {
+      background: var(--accent);
+      border-color: transparent;
+      color: var(--accent-fg);
+    }
+    button.act.primary:hover { filter: brightness(1.05); }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <p class="title">夸克划词翻译</p>
+
+  <div class="seg" role="group" aria-label="显示模式">
+    <button type="button" class="seg-btn" data-mode="full">全文</button>
+    <button type="button" class="seg-btn" data-mode="bilingual">对照</button>
+    <button type="button" class="seg-btn" data-mode="hover">悬停</button>
+  </div>
+
+  <div class="progress" id="progressWrap" hidden>
+    <div class="bar"><div class="bar-fill" id="progressFill"></div></div>
+    <span class="progress-text" id="progressText"></span>
+  </div>
+
+  <p class="status" id="status" role="status" aria-live="polite"></p>
+
+  <div class="row">
+    <button type="button" class="act primary" id="translateBtn">翻译整页</button>
+    <button type="button" class="act" id="cancelBtn" hidden>取消</button>
+    <button type="button" class="act" id="restoreBtn">还原原文</button>
+    <button type="button" class="act" id="settingsBtn">打开设置页</button>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -1,6 +1,6 @@
 import { STORAGE_KEY } from './lib/constants.js';
 import { makeError } from './lib/errors.js';
-import { translateText } from './lib/translate.js';
+import { translateText, translateBatch } from './lib/translate.js';
 
 const TEST_TEXT = 'Hello, world. This is a connection test.';
 const MAX_KEY_LENGTH = 512;
@@ -50,6 +50,13 @@ async function handleTranslate(text) {
   return translateText({ text, apiKey });
 }
 
+// 整页批翻译：不设字符上限（成本由用户控制），走批翻译 system prompt。
+async function handleTranslateBatch(text) {
+  const apiKey = await readStoredKey();
+  if (!apiKey) return makeError('NO_KEY');
+  return translateBatch({ text, apiKey });
+}
+
 // 测试连接优先用消息里带的临时 Key（不落盘），没带才回退到已保存的 Key。
 async function handleTestConnection(providedKey) {
   const apiKey = normalizeKey(providedKey) || await readStoredKey();
@@ -64,6 +71,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === 'QT_TRANSLATE') {
     const text = typeof message.text === 'string' ? message.text : '';
     handleTranslate(text)
+      .then(sendResponse)
+      .catch(() => sendResponse(makeError('UNKNOWN')));
+    return true;
+  }
+
+  if (message.type === 'QT_TRANSLATE_BATCH') {
+    const text = typeof message.text === 'string' ? message.text : '';
+    handleTranslateBatch(text)
       .then(sendResponse)
       .catch(() => sendResponse(makeError('UNKNOWN')));
     return true;
@@ -89,10 +104,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   return undefined;
-});
-
-chrome.action.onClicked.addListener(() => {
-  chrome.runtime.openOptionsPage();
 });
 
 chrome.runtime.onInstalled.addListener((details) => {

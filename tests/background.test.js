@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 const EXT_ID = 'test-ext-id';
-const listeners = { message: [], actionClicked: [], installed: [] };
+const listeners = { message: [], installed: [] };
 const storage = {};
 let openedOptions = 0;
 
@@ -13,7 +13,6 @@ globalThis.chrome = {
     onInstalled: { addListener: (fn) => listeners.installed.push(fn) },
     openOptionsPage: () => { openedOptions += 1; },
   },
-  action: { onClicked: { addListener: (fn) => listeners.actionClicked.push(fn) } },
   storage: {
     local: {
       get: async (key) => ({ [key]: storage[key] }),
@@ -212,10 +211,50 @@ test('QT_OPEN_OPTIONS 从网页/扩展页发来会打开设置页并回 ok', asy
   assert.equal(openedOptions, 2);
 });
 
-test('点扩展图标打开设置页', () => {
-  assert.equal(listeners.actionClicked.length, 1);
-  listeners.actionClicked[0]();
-  assert.equal(openedOptions, 1);
+test('QT_TRANSLATE_BATCH 没存 key → NO_KEY，不发请求', async () => {
+  await withFetch(() => okJson('x'), async (calls) => {
+    const res = await send({ type: 'QT_TRANSLATE_BATCH', text: '[1]\nHello' }, webSender);
+    assert.equal(res.responded, true);
+    assert.equal(res.value.ok, false);
+    assert.equal(res.value.code, 'NO_KEY');
+    assert.equal(res.value.openOptions, true);
+    assert.equal(calls.length, 0);
+  })();
+});
+
+test('QT_TRANSLATE_BATCH 用批翻译 prompt，且不受 2000 字符上限限制', async () => {
+  storage.deepseekApiKey = 'sk-stored-key';
+  const big = '[1]\n' + 'a'.repeat(2500);
+  await withFetch(() => okJson('[1]\n译文'), async (calls) => {
+    const res = await send({ type: 'QT_TRANSLATE_BATCH', text: big }, webSender);
+    assert.equal(res.value.ok, true);
+    assert.equal(res.value.translation, '[1]\n译文');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].init.headers.Authorization, 'Bearer sk-stored-key');
+    const body = JSON.parse(calls[0].init.body);
+    assert.equal(body.messages[1].content, big);
+    assert.match(body.messages[0].content, /编号/);
+    assert.match(body.messages[0].content, /只输出译文/);
+    assert.ok(!body.messages[0].content.includes('aaaa'), '原文不应拼进 system');
+  })();
+});
+
+test('QT_TRANSLATE_BATCH 空文本 → EMPTY，不发请求', async () => {
+  storage.deepseekApiKey = 'sk-stored-key';
+  await withFetch(() => okJson('x'), async (calls) => {
+    const res = await send({ type: 'QT_TRANSLATE_BATCH', text: '   ' }, webSender);
+    assert.equal(res.value.ok, false);
+    assert.equal(res.value.code, 'EMPTY');
+    assert.equal(calls.length, 0);
+  })();
+});
+
+test('QT_TRANSLATE_BATCH 来自 file:// 页面也接受', async () => {
+  storage.deepseekApiKey = 'sk-stored-key';
+  await withFetch(() => okJson('[1]\n你好'), async () => {
+    const res = await send({ type: 'QT_TRANSLATE_BATCH', text: '[1]\nHi' }, fileSender);
+    assert.equal(res.value.ok, true);
+  })();
 });
 
 test('首次安装时打开设置页，更新时不打扰', () => {

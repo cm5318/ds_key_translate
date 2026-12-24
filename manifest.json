@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "夸克划词翻译（DeepSeek）",
   "version": "0.1.0",
-  "description": "在网页上选中文字后点击「译」，用 DeepSeek 翻译成简体中文。",
+  "description": "划词翻译 + 整页翻译：选中文字点「译」，或点工具栏图标整页翻译（DeepSeek）。",
   "minimum_chrome_version": "102",
   "permissions": [
     "storage"
@@ -21,7 +21,10 @@
       ],
       "js": [
         "src/styles.js",
-        "src/content.js"
+        "src/content.js",
+          "src/page-styles.js",
+        "src/page-core.js",
+        "src/page-translate.js"
       ],
       "run_at": "document_idle"
     }
@@ -33,7 +36,8 @@
     "128": "icons/icon128.png"
   },
   "action": {
-    "default_title": "设置 DeepSeek API Key",
+    "default_title": "夸克划词翻译",
+    "default_popup": "src/popup.html",
     "default_icon": {
       "16": "icons/icon16.png",
       "32": "icons/icon32.png",
