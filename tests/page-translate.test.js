@@ -785,3 +785,87 @@ test('译文含连续空格：再点翻译不重发请求，还原回到最初�
   sendContent({ type: 'QT_PAGE_RESTORE' });
   assert.equal(bodyEl.childNodes[0].textContent, 'Original');
 });
+
+test('悬停：从空白进入文本（caret 不可用）能首次出现气泡', async () => {
+  const div = new FakeElement('DIV');
+  const firstText = new FakeText('First');
+  firstText.rect = { left: 50, top: 0, right: 100, bottom: 20 };
+  div.appendChild(firstText);
+  div.appendChild(new FakeElement('INPUT'));
+  const secondText = new FakeText('Second');
+  secondText.rect = { left: 120, top: 0, right: 180, bottom: 20 };
+  div.appendChild(secondText);
+  setBody(div);
+  sendContent({ type: 'QT_PAGE_SET_MODE', mode: 'hover' });
+  responder = okResponder;
+  sendContent({ type: 'QT_PAGE_START' });
+  await sleep(5);
+
+  documentMock.caretRangeFromPoint = () => null;
+
+  fireDocument('mouseover', { target: div, clientX: 10, clientY: 10 });
+  assert.equal(getTooltip().hidden, true, '空白处不显示');
+
+  fireDocument('mousemove', { target: div, clientX: 60, clientY: 10 });
+  await sleep(60);
+  assert.equal(getTooltip().hidden, false, '移到文本应出现气泡');
+  assert.equal(getTooltip().textContent, '译(First)');
+});
+
+test('悬停：从文本移到空白后气泡延迟收起', async () => {
+  const div = new FakeElement('DIV');
+  const firstText = new FakeText('First');
+  firstText.rect = { left: 0, top: 0, right: 50, bottom: 20 };
+  div.appendChild(firstText);
+  div.appendChild(new FakeElement('INPUT')); // 使 firstText 成为文本段（div 不整体成段）
+  setBody(div);
+  sendContent({ type: 'QT_PAGE_SET_MODE', mode: 'hover' });
+  responder = okResponder;
+  sendContent({ type: 'QT_PAGE_START' });
+  await sleep(5);
+
+  documentMock.caretRangeFromPoint = () => null;
+
+  fireDocument('mouseover', { target: div, clientX: 10, clientY: 10 });
+  assert.equal(getTooltip().hidden, false, '文本上显示气泡');
+
+  fireDocument('mousemove', { target: div, clientX: 200, clientY: 10 });
+  await sleep(300);
+  assert.equal(getTooltip().hidden, true, '移到空白后收起');
+});
+
+test('悬停：重叠矩形优先事件目标（前景段）', async () => {
+  const back = pEl('Back');
+  back.rect = { left: 0, top: 0, right: 100, bottom: 20 };
+  const front = pEl('Front');
+  front.rect = { left: 0, top: 0, right: 100, bottom: 20 };
+  setBody(back, front);
+  sendContent({ type: 'QT_PAGE_SET_MODE', mode: 'hover' });
+  responder = okResponder;
+  sendContent({ type: 'QT_PAGE_START' });
+  await sleep(5);
+
+  documentMock.caretRangeFromPoint = () => null;
+
+  fireDocument('mouseover', { target: front, clientX: 50, clientY: 10 });
+  assert.equal(getTooltip().textContent, '译(Front)', '应显示前景段译文');
+});
+
+test('切模式清除 mousemove 节流定时器与 lastPointer，不重新弹气泡', async () => {
+  const p1 = pEl('Hello world');
+  setBody(p1);
+  sendContent({ type: 'QT_PAGE_SET_MODE', mode: 'hover' });
+  responder = okResponder;
+  sendContent({ type: 'QT_PAGE_START' });
+  await sleep(5);
+
+  fireDocument('mouseover', { target: p1 });
+  assert.equal(getTooltip().hidden, false);
+
+  fireDocument('mousemove', { target: p1, clientX: 1, clientY: 1 });
+  sendContent({ type: 'QT_PAGE_SET_MODE', mode: 'full' });
+  sendContent({ type: 'QT_PAGE_SET_MODE', mode: 'hover' });
+  await sleep(60);
+
+  assert.equal(getTooltip().hidden, true, '切模式后旧 mousemove 定时器不应重新弹出气泡');
+});

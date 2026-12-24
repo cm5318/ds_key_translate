@@ -276,29 +276,54 @@
     return null;
   }
 
-  function hitTestNode(node, x, y) {
-    let rects = null;
+  function getNodeRects(node) {
     try {
-      if (node.nodeType === 1) {
-        if (typeof node.getClientRects === 'function') rects = node.getClientRects();
-        else if (typeof node.getBoundingClientRect === 'function') rects = [node.getBoundingClientRect()];
-      } else if (node.nodeType === 3) {
-        if (typeof document.createRange === 'function') {
-          const range = document.createRange();
+        if (node.nodeType === 1) {
+          if (typeof node.getClientRects === 'function') return node.getClientRects();
+        if (typeof node.getBoundingClientRect === 'function') return [node.getBoundingClientRect()];
+        } else if (node.nodeType === 3) {
+          if (typeof document.createRange === 'function') {
+            const range = document.createRange();
           range.selectNodeContents(node);
-          rects = range.getClientRects();
+          return range.getClientRects();
+          }
         }
+      } catch (err) {
+        // 忽略
       }
-    } catch (err) {
-      rects = null;
+    return null;
     }
+
+    function hitTestNode(node, x, y) {
+      const rects = getNodeRects(node);
     if (!rects) return false;
     for (let i = 0; i < rects.length; i += 1) {
-      const r = rects[i];
+        const r = rects[i];
       if (r && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) return true;
-    }
+      }
     return false;
-  }
+    }
+
+    function nodeDepth(node) {
+      let depth = 0;
+      let n = node;
+      while (n && n.parentNode) {
+        depth += 1;
+        n = n.parentNode;
+      }
+      return depth;
+    }
+
+    function hitRectArea(node) {
+      const rects = getNodeRects(node);
+      if (!rects || rects.length === 0) return Infinity;
+      let min = Infinity;
+      for (let i = 0; i < rects.length; i += 1) {
+        const r = rects[i];
+      if (r) min = Math.min(min, Math.max(0, r.width) * Math.max(0, r.height));
+    }
+    return min;
+    }
 
   function resolveHoverNode(target, x, y) {
     if (!hoverMap) return null;
@@ -317,13 +342,42 @@
         const hit = findHoverNodeByAncestor(textNode);
         if (hit) return hit;
       }
-      // 2) 回退：对已记录段做 Range getClientRects 命中测试
-      for (const node of hoverMap.keys()) {
-        if (hitTestNode(node, x, y)) return node;
-      }
     }
-    // 3) 回退：从事件目标向上查祖先
-    return findHoverNodeByAncestor(target);
+    // 2) 事件目标或其祖先就是已记录段：重叠/前景时优先用它，不按 Map 顺序
+    const byTarget = findHoverNodeByAncestor(target);
+    if (byTarget) return byTarget;
+    // 3) 几何命中回退：取最深（最具体）的命中，同深度取面积最小者
+    if (Number.isFinite(x) && Number.isFinite(y)) {
+      let best = null;
+      let bestDepth = -1;
+      let bestArea = Infinity;
+      for (const node of hoverMap.keys()) {
+        if (!hitTestNode(node, x, y)) continue;
+        const depth = nodeDepth(node);
+        const area = hitRectArea(node);
+        if (depth > bestDepth || (depth === bestDepth && area < bestArea)) {
+          best = node;
+          bestDepth = depth;
+          bestArea = area;
+        }
+      }
+      if (best) return best;
+    }
+    return null;
+  }
+
+  function handleHoverPoint(target, x, y) {
+    const node = resolveHoverNode(target, x, y);
+    if (node) {
+      if (node !== hoverNode || !tooltip || tooltip.hidden) {
+        showTooltip(hoverMap.get(node), rectOf(node), node);
+      } else if (hoverHideTimer) {
+        clearTimeout(hoverHideTimer);
+        hoverHideTimer = 0;
+      }
+    } else if (tooltip && !tooltip.hidden) {
+      hideTooltip(false);
+    }
   }
 
   // ---------- 渲染 ----------
@@ -411,6 +465,11 @@
     }
     hoverMap = typeof Map === 'function' ? new Map() : null;
     hoverNode = null;
+    if (mouseMoveTimer) {
+        clearTimeout(mouseMoveTimer);
+      mouseMoveTimer = 0;
+    }
+    lastPointer = null;
     hideTooltip(true);
   }
 
@@ -654,26 +713,20 @@
       }
       return;
     }
-    const node = resolveHoverNode(target, event.clientX, event.clientY);
-    if (node) showTooltip(hoverMap.get(node), rectOf(node), node);
-  }
+    handleHoverPoint(target, event.clientX, event.clientY);
+    }
 
   function onMouseMove(event) {
     if (!event || !Number.isFinite(event.clientX) || !Number.isFinite(event.clientY)) return;
-    if (!tooltip || tooltip.hidden) return;
     lastPointer = { x: event.clientX, y: event.clientY, target: event.target };
     if (mouseMoveTimer) return;
     mouseMoveTimer = setTimeout(() => {
-      mouseMoveTimer = 0;
-      if (!tooltip || tooltip.hidden) return;
+        mouseMoveTimer = 0;
       const p = lastPointer;
       if (!p) return;
-      const node = resolveHoverNode(p.target, p.x, p.y);
-      if (node && node !== hoverNode) {
-        showTooltip(hoverMap.get(node), rectOf(node), node);
-      }
-    }, 50);
-  }
+      handleHoverPoint(p.target, p.x, p.y);
+      }, 50);
+    }
 
   function onMouseOut(event) {
     const to = event.relatedTarget;
